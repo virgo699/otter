@@ -37,7 +37,7 @@ jobs:
           CLIENT_OUT="$(bash scripts/bootstrap.sh client --dry-run --offline --import-only --no-system-proxy \
             --link otter://test --prefix "$TEST_ROOT/client" --output "$TEST_ROOT/config-client/client.toml" 2>&1)"
           [[ "$CLIENT_OUT" == *"$RELEASE_BASE"* ]] || { printf '%s\n' "$CLIENT_OUT"; exit 1; }
-          INSTALL_OUT="$(bash scripts/install.sh --dry-run --mode both --repo virgo699/otter \
+          INSTALL_OUT="$(bash scripts/install.sh --dry-run --mode both \
             --prefix "$TEST_ROOT/install-dry" 2>&1)"
           [[ "$INSTALL_OUT" == *"$RELEASE_BASE"* ]] || { printf '%s\n' "$INSTALL_OUT"; exit 1; }
           for PATH_TO_CHECK in server config-server client config-client install-dry; do
