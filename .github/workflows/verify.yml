@@ -1,0 +1,118 @@
+name: Verify distribution scripts
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Shell scripts (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check shell syntax, public defaults, and archive checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          for SCRIPT in scripts/*.sh; do
+            bash -n "$SCRIPT"
+          done
+
+          TEST_ROOT="$(mktemp -d "$RUNNER_TEMP/otter-verify.XXXXXX")"
+          trap 'rm -rf "$TEST_ROOT"' EXIT
+          RELEASE_BASE='https://github.com/virgo699/otter/releases/latest/download/otter-proxy-'
+
+          SERVER_OUT="$(bash scripts/bootstrap.sh server --dry-run --offline --no-tune --no-systemd \
+            --advertise 203.0.113.10 --prefix "$TEST_ROOT/server" --dir "$TEST_ROOT/config-server" 2>&1)"
+          [[ "$SERVER_OUT" == *"$RELEASE_BASE"* ]] || { printf '%s\n' "$SERVER_OUT"; exit 1; }
+          CLIENT_OUT="$(bash scripts/bootstrap.sh client --dry-run --offline --import-only --no-system-proxy \
+            --link otter://test --prefix "$TEST_ROOT/client" --output "$TEST_ROOT/config-client/client.toml" 2>&1)"
+          [[ "$CLIENT_OUT" == *"$RELEASE_BASE"* ]] || { printf '%s\n' "$CLIENT_OUT"; exit 1; }
+          INSTALL_OUT="$(bash scripts/install.sh --dry-run --mode both --repo virgo699/otter \
+            --prefix "$TEST_ROOT/install-dry" 2>&1)"
+          [[ "$INSTALL_OUT" == *"$RELEASE_BASE"* ]] || { printf '%s\n' "$INSTALL_OUT"; exit 1; }
+          for PATH_TO_CHECK in server config-server client config-client install-dry; do
+            [ ! -e "$TEST_ROOT/$PATH_TO_CHECK" ]
+          done
+
+          case "$(uname -s)" in
+            Linux) OS=linux ;;
+            Darwin) OS=darwin ;;
+            *) exit 1 ;;
+          esac
+          case "$(uname -m)" in
+            x86_64|amd64) ARCH=x86_64 ;;
+            aarch64|arm64) ARCH=aarch64 ;;
+            *) exit 1 ;;
+          esac
+          PACKAGE="otter-proxy-${OS}-${ARCH}"
+          ASSET="${PACKAGE}.tar.gz"
+          mkdir -p "$TEST_ROOT/stage/$PACKAGE" "$TEST_ROOT/release"
+          for BINARY in otter-server otter-client; do
+            printf '#!/usr/bin/env bash\nexit 0\n' > "$TEST_ROOT/stage/$PACKAGE/$BINARY"
+          done
+          tar -czf "$TEST_ROOT/release/$ASSET" -C "$TEST_ROOT/stage" "$PACKAGE"
+          (
+            cd "$TEST_ROOT/release"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$ASSET" > SHA256SUMS
+            else
+              shasum -a 256 "$ASSET" > SHA256SUMS
+            fi
+          )
+          bash scripts/install.sh --mode both --release-url "file://$TEST_ROOT/release" \
+            --prefix "$TEST_ROOT/installed"
+          for BINARY in otter-server otter-client; do
+            [ -x "$TEST_ROOT/installed/bin/$BINARY" ]
+            cmp "$TEST_ROOT/stage/$PACKAGE/$BINARY" "$TEST_ROOT/installed/bin/$BINARY"
+          done
+
+          printf '%064d  %s\n' 0 "$ASSET" > "$TEST_ROOT/release/SHA256SUMS"
+          if BAD_OUT="$(bash scripts/install.sh --mode both --release-url "file://$TEST_ROOT/release" \
+            --prefix "$TEST_ROOT/rejected" 2>&1)"; then
+            printf '%s\n' 'Installer accepted an incorrect checksum.'
+            exit 1
+          fi
+          [[ "$BAD_OUT" == *'SHA-256 mismatch'* ]] || { printf '%s\n' "$BAD_OUT"; exit 1; }
+          [ ! -e "$TEST_ROOT/rejected" ]
+          printf '%s\n' 'PASS: shell syntax, public downloads, dry runs, and checksum acceptance/rejection.'
+
+  windows:
+    name: Windows PowerShell
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Parse and verify Windows installer defaults without system changes
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in Get-ChildItem -LiteralPath scripts -Filter '*.ps1') {
+            $tokens = $null
+            $parseErrors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile(
+              $script.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors) {
+              throw ($parseErrors | Out-String)
+            }
+          }
+          $installDir = Join-Path $env:RUNNER_TEMP 'otter-verify\install'
+          $configPath = Join-Path $env:RUNNER_TEMP 'otter-verify\config\client.toml'
+          $output = & .\scripts\connect-client.ps1 -DryRun -Link 'otter://test' `
+            -Background -NoSystemProxy -ForceDownload -InstallDir $installDir -ConfigPath $configPath *>&1 | Out-String
+          $expectedUrl = 'https://github.com/virgo699/otter/releases/latest/download/otter-proxy-windows-x86_64.zip'
+          if (-not $output.Contains($expectedUrl)) {
+            throw "Windows installer did not use the public release URL.`n$output"
+          }
+          if ((Test-Path -LiteralPath $installDir) -or (Test-Path -LiteralPath $configPath)) {
+            throw 'Windows dry run created installation files.'
+          }
+          Write-Host 'PASS: PowerShell syntax, default public download, and dry run.'
